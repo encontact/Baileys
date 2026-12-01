@@ -407,6 +407,7 @@ const buildEditUpdate = (args: {
 		)
 		return null
 	}
+
 	return {
 		key: { ...args.messageKey, id: args.targetKey.id! },
 		update: {
@@ -444,6 +445,7 @@ function decryptWithJidFallback(
 		) {
 			throw primaryErr
 		}
+
 		try {
 			return decryptMessageEdit(encrypted, { ...fallback, editEncKey, originalMsgId })
 		} catch (fallbackErr) {
@@ -459,16 +461,130 @@ function decryptWithJidFallback(
  * or null when no mapping is known. Used to build the fallback HKDF
  * info buffer when the primary decrypt fails GCM verification.
  */
-async function alternateAddressing(jid: string, signalRepository: SignalRepositoryWithLIDStore): Promise<string | null> {
+async function alternateAddressing(
+	jid: string,
+	signalRepository: SignalRepositoryWithLIDStore
+): Promise<string | null> {
 	try {
 		if (isLidUser(jid)) {
 			const pn = await signalRepository.lidMapping.getPNForLID(jid)
 			return pn ? jidNormalizedUser(pn) : null
 		}
+
 		const lid = await signalRepository.lidMapping.getLIDForPN(jid)
 		return lid ? jidNormalizedUser(lid) : null
 	} catch {
 		return null
+	}
+}
+
+/**
+ * Decrypts the E2EE message-edit envelope (`secretEncryptedMessage` carrying
+ * `MESSAGE_EDIT`) and emits the resulting `messages.update`. Lives outside
+ * `processMessage` so the guards read as a flat sequence of early returns.
+ */
+async function processMessageEditEnvelope(
+	secEnc: proto.Message.ISecretEncryptedMessage,
+	message: WAMessage,
+	meId: string,
+	{
+		ev,
+		signalRepository,
+		logger,
+		getMessage
+	}: Pick<ProcessMessageContext, 'ev' | 'signalRepository' | 'logger' | 'getMessage'>
+) {
+	const targetKey = secEnc.targetMessageKey!
+
+	// WA Web (`WAWebParseMessageEditEncryptedMessageProto`) rejects
+	// envelopes whose IV is not exactly 12 bytes — we do the same so the
+	// error path is a clear log instead of an opaque GCM failure.
+	if (!targetKey?.id || !secEnc.encPayload?.length || secEnc.encIv?.length !== 12) {
+		logger?.warn(
+			{ targetKey, ivLen: secEnc.encIv?.length, hasPayload: !!secEnc.encPayload?.length },
+			'MESSAGE_EDIT envelope malformed (missing targetKey/payload or IV != 12) — skipping'
+		)
+		return
+	}
+
+	const targetMsg = await getMessage(targetKey)
+	if (!targetMsg) {
+		logger?.warn({ targetKey }, 'original message not found in store, cannot decrypt secretEncryptedMessage edit')
+		return
+	}
+
+	try {
+		const meIdNormalised = jidNormalizedUser(meId)
+		const editEncKey = targetMsg.messageContextInfo?.messageSecret
+		if (!editEncKey) {
+			logger?.warn({ targetKey }, 'message edit: missing messageSecret on original message — cannot decrypt')
+			return
+		}
+
+		// ── original sender of the edited message ────────────────────
+		// `targetKey.fromMe` is from the ENVELOPE SENDER'S perspective,
+		// not ours. When someone else edits their own msg in a group,
+		// the envelope arrives with `message.key.fromMe = false` but
+		// `targetKey.fromMe = true` — falling back to `meId` here
+		// feeds OUR jid into HKDF and GCM tag verification fails.
+		//
+		// Resolution:
+		//   1. `targetKey.participant` if set (always in groups when WA
+		//      bothered to include it).
+		//   2. If `targetKey.fromMe` → author of the envelope itself
+		//      (meId when the envelope is fromMe, otherwise the
+		//      envelope's `participant`). Mirrors WA Web's
+		//      `MsgGetters.getOriginalSender` once you adjust the
+		//      "self" reference for the envelope's perspective.
+		//   3. `targetKey.remoteJid` (1:1 incoming edit from the other
+		//      party).
+		const envelopeAuthorRaw = message.key.fromMe ? meIdNormalised : message.key.participant || message.key.remoteJid!
+		const origSenderRaw = targetKey.participant || (targetKey.fromMe ? envelopeAuthorRaw : targetKey.remoteJid!)
+
+		// Editor JID — author of the envelope itself, in the *raw*
+		// addressing form (LID in LID groups, PN in PN groups). We
+		// deliberately do NOT use `getKeyAuthor` here because it
+		// prefers `participantAlt` which is the OTHER addressing
+		// form — the sender encrypts with whatever form the chat
+		// is actually using, and the alt form is what we feed into
+		// the LID↔PN fallback below.
+		const editorRaw = envelopeAuthorRaw
+
+		// JID forms threaded into HKDF info MUST match what the
+		// sender used. We try the JIDs as received first, then a
+		// LID↔PN swap when available — mirrors WA Web's
+		// `decryptAddOn` cross-addressing fallback.
+		const altOrig = await alternateAddressing(origSenderRaw, signalRepository)
+		const altEditor = await alternateAddressing(editorRaw, signalRepository)
+		const primary = {
+			originalSenderJid: jidNormalizedUser(origSenderRaw),
+			editorJid: jidNormalizedUser(editorRaw)
+		}
+		const fallback =
+			altOrig || altEditor
+				? {
+						originalSenderJid: altOrig ?? primary.originalSenderJid,
+						editorJid: altEditor ?? primary.editorJid
+					}
+				: null
+
+		const update = buildEditUpdate({
+			editEncKey,
+			encPayload: secEnc.encPayload,
+			encIv: secEnc.encIv,
+			primary,
+			fallback,
+			originalMsgId: targetKey.id,
+			messageKey: message.key,
+			targetKey,
+			fallbackTimestamp: toNumber(message.messageTimestamp),
+			logger
+		})
+		if (update) {
+			ev.emit('messages.update', [update])
+		}
+	} catch (err) {
+		logger?.warn({ err, targetKey }, 'failed to decrypt secretEncryptedMessage MESSAGE_EDIT')
 	}
 }
 
@@ -777,105 +893,12 @@ const processMessage = async (
 		// decryption key, and surface the decoded inner Message via the same
 		// `messages.update` event used by the legacy edit path so consumers do
 		// not need a new event type.
-		const secEnc = content.secretEncryptedMessage
-		const targetKey = secEnc.targetMessageKey!
-
-		// WA Web (`WAWebParseMessageEditEncryptedMessageProto`) rejects
-		// envelopes whose IV is not exactly 12 bytes — we do the same so the
-		// error path is a clear log instead of an opaque GCM failure.
-		if (!targetKey?.id || !secEnc.encPayload?.length || secEnc.encIv?.length !== 12) {
-			logger?.warn(
-				{ targetKey, ivLen: secEnc.encIv?.length, hasPayload: !!secEnc.encPayload?.length },
-				'MESSAGE_EDIT envelope malformed (missing targetKey/payload or IV != 12) — skipping'
-			)
-		} else {
-			const targetMsg = await getMessage(targetKey)
-			if (!targetMsg) {
-				logger?.warn(
-					{ targetKey },
-					'original message not found in store, cannot decrypt secretEncryptedMessage edit'
-				)
-			} else {
-				try {
-					const meIdNormalised = jidNormalizedUser(meId)
-					const editEncKey = targetMsg.messageContextInfo?.messageSecret
-					if (!editEncKey) {
-						logger?.warn(
-							{ targetKey },
-							'message edit: missing messageSecret on original message — cannot decrypt'
-						)
-					} else {
-						// ── original sender of the edited message ────────────────────
-						// `targetKey.fromMe` is from the ENVELOPE SENDER'S perspective,
-						// not ours. When someone else edits their own msg in a group,
-						// the envelope arrives with `message.key.fromMe = false` but
-						// `targetKey.fromMe = true` — falling back to `meId` here
-						// feeds OUR jid into HKDF and GCM tag verification fails.
-						//
-						// Resolution:
-						//   1. `targetKey.participant` if set (always in groups when WA
-						//      bothered to include it).
-						//   2. If `targetKey.fromMe` → author of the envelope itself
-						//      (meId when the envelope is fromMe, otherwise the
-						//      envelope's `participant`). Mirrors WA Web's
-						//      `MsgGetters.getOriginalSender` once you adjust the
-						//      "self" reference for the envelope's perspective.
-						//   3. `targetKey.remoteJid` (1:1 incoming edit from the other
-						//      party).
-						const envelopeAuthorRaw = message.key.fromMe
-							? meIdNormalised
-							: message.key.participant || message.key.remoteJid!
-						const origSenderRaw =
-							targetKey.participant || (targetKey.fromMe ? envelopeAuthorRaw : targetKey.remoteJid!)
-
-						// Editor JID — author of the envelope itself, in the *raw*
-						// addressing form (LID in LID groups, PN in PN groups). We
-						// deliberately do NOT use `getKeyAuthor` here because it
-						// prefers `participantAlt` which is the OTHER addressing
-						// form — the sender encrypts with whatever form the chat
-						// is actually using, and the alt form is what we feed into
-						// the LID↔PN fallback below.
-						const editorRaw = envelopeAuthorRaw
-
-						// JID forms threaded into HKDF info MUST match what the
-						// sender used. We try the JIDs as received first, then a
-						// LID↔PN swap when available — mirrors WA Web's
-						// `decryptAddOn` cross-addressing fallback.
-						const altOrig = await alternateAddressing(origSenderRaw, signalRepository)
-						const altEditor = await alternateAddressing(editorRaw, signalRepository)
-						const primary = {
-							originalSenderJid: jidNormalizedUser(origSenderRaw),
-							editorJid: jidNormalizedUser(editorRaw)
-						}
-						const fallback =
-							altOrig || altEditor
-								? {
-										originalSenderJid: altOrig ?? primary.originalSenderJid,
-										editorJid: altEditor ?? primary.editorJid
-									}
-								: null
-
-						const update = buildEditUpdate({
-							editEncKey,
-							encPayload: secEnc.encPayload,
-							encIv: secEnc.encIv,
-							primary,
-							fallback,
-							originalMsgId: targetKey.id,
-							messageKey: message.key,
-							targetKey,
-							fallbackTimestamp: toNumber(message.messageTimestamp),
-							logger
-						})
-						if (update) {
-							ev.emit('messages.update', [update])
-						}
-					}
-				} catch (err) {
-					logger?.warn({ err, targetKey }, 'failed to decrypt secretEncryptedMessage MESSAGE_EDIT')
-				}
-			}
-		}
+		await processMessageEditEnvelope(content.secretEncryptedMessage, message, meId, {
+			ev,
+			signalRepository,
+			logger,
+			getMessage
+		})
 	} else if (message.messageStubType) {
 		const jid = message.key?.remoteJid!
 		//let actor = whatsappID (message.participant)
